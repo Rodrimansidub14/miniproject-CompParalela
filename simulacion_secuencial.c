@@ -51,7 +51,15 @@ static inline double now_sec(void) {
     return (double)clock() / CLOCKS_PER_SEC;
 #endif
 }
-
+#ifndef STOP_EPS
+  #define STOP_EPS 0          // 0 = parada estricta (sin movimientos)
+#endif
+#ifndef STOP_STREAK
+  #define STOP_STREAK 3       // nº ticks seguidos cumpliendo el criterio
+#endif
+#ifndef SAMPLE_N
+  #define SAMPLE_N 20         // nº de vehículos a imprimir como muestra
+#endif
 // Acumuladores de tiempo (para reporte al final)
 static double ACC_LIGHTS = 0.0, ACC_MOVE = 0.0, ACC_TOTAL = 0.0;
 
@@ -166,9 +174,13 @@ static void update_traffic_lights(TrafficLight *lights, int num_lights) {
 // - Si el semáforo de su carril está por delante y en ROJO o AMARILLO, frena en la línea de alto.
 // - En otro caso, avanza con su velocidad limitada por max_speed.
 // O(1) por vehículo; aquí no se modelan interacciones entre vehículos.
-static void move_vehicles(Vehicle *vehicles, int num_vehicles, TrafficLight *lights) {
+static int move_vehicles(Vehicle *vehicles, int num_vehicles, TrafficLight *lights) {
+    int moved_count = 0;
+
     for (int i = 0; i < num_vehicles; i++) {
         Vehicle *v = &vehicles[i];
+        int old_pos = v->pos;
+
         TrafficLight *L = &lights[v->target_light_id];
         int stop_cell = L->pos_cell - v->length;
         int next_pos  = v->pos;
@@ -180,15 +192,25 @@ static void move_vehicles(Vehicle *vehicles, int num_vehicles, TrafficLight *lig
             v->waiting = 1;
             if (stop_cell > v->pos) next_pos = stop_cell;   // avanza hasta la línea
         } else {
-            // Avance normal
+            // Avance normal con límite de velocidad
             v->waiting = 0;
             int step = (v->speed > 0 ? v->speed : 1);
             if (step > v->max_speed) step = v->max_speed;
-            next_pos = v->pos + step;
-            if (next_pos >= ROAD_LENGTH) next_pos = ROAD_LENGTH - 1;
+
+            // (b) Respawn: al pasar el final, reaparece en 0
+            int np = v->pos + step;
+            if (np >= ROAD_LENGTH) {
+                np = 0;
+                v->waiting = 0;
+            }
+            next_pos = np;
         }
+
         v->pos = next_pos;
+        if (v->pos != old_pos) moved_count++;
     }
+
+    return moved_count;
 }
 
 /* ===== Validador de estado por tick (Paso 7) ===== */
@@ -213,63 +235,79 @@ static int validate_tick(Vehicle *v, int nv, TrafficLight *L, int nl) {
 
 // ---------------- Impresión y Bucle -----------------------
 static void print_state(int iter, int num_threads,
-                        Vehicle *vehicles, int nv,
-                        TrafficLight *lights, int nl)
+    Vehicle *vehicles, int nv,
+    TrafficLight *lights, int nl)
 {
- (void)num_threads; 
+(void)num_threads;
 #ifdef VERBOSE
-    printf("Iteración %d\n", iter);
-    for (int i = 0; i < nv; i++)
-        printf("Vehículo %d - Posición: %d\n", i, vehicles[i].pos);
-    for (int j = 0; j < nl; j++)
-        printf("Semáforo %d - Estado: %s\n", j, (nl>j ? S(lights[j].state) : "?"));
+printf("Iteración %d\n", iter);
+int sample = (nv < SAMPLE_N ? nv : SAMPLE_N);
+for (int i = 0; i < sample; i++)
+printf("Vehículo %d - Posición: %d\n", i, vehicles[i].pos);
+if (nv > sample)
+printf("... (%d vehículos más)\n", nv - sample);
+for (int j = 0; j < nl; j++)
+printf("Semáforo %d - Estado: %s\n", j, (nl>j ? S(lights[j].state) : "?"));
 #else
-    printf("Iter %d | L0=%s L1=%s | V0pos=%d\n",
-           iter,
-           (nl>0? S(lights[0].state) : "?"),
-           (nl>1? S(lights[1].state) : "?"),
-           (nv>0? vehicles[0].pos : -1));
+printf("Iter %d | L0=%s L1=%s | V0pos=%d\n",
+iter,
+(nl>0? S(lights[0].state) : "?"),
+(nl>1? S(lights[1].state) : "?"),
+(nv>0? vehicles[0].pos : -1));
 #endif
 }
+
 // Bucle principal: por cada tick actualiza semáforos y mueve vehículos.
 // (Instrumentado para medir tiempos y validar invariantes si se activan).
 static void simulate_traffic(int num_iterations, Vehicle *vehicles, int num_vehicles,
-                             TrafficLight *lights, int num_lights)
+    TrafficLight *lights, int num_lights)
 {
-    for (int i = 0; i < num_iterations; i++) {
+int streak = 0;  // racha de ticks cumpliendo el criterio de parada
+
+for (int i = 0; i < num_iterations; i++) {
 #ifdef ENABLE_TIMING
-        double t0 = now_sec();
+double t0 = now_sec();
 #endif
-        update_traffic_lights(lights, num_lights);
+update_traffic_lights(lights, num_lights);
 #ifdef ENABLE_TIMING
-        double t1 = now_sec();
+double t1 = now_sec();
 #endif
-        move_vehicles(vehicles, num_vehicles, lights);
+int moved = move_vehicles(vehicles, num_vehicles, lights);
 #ifdef ENABLE_TIMING
-        double t2 = now_sec();
-        ACC_LIGHTS += (t1 - t0);
-        ACC_MOVE   += (t2 - t1);
-        ACC_TOTAL  += (t2 - t0);
+double t2 = now_sec();
+ACC_LIGHTS += (t1 - t0);
+ACC_MOVE   += (t2 - t1);
+ACC_TOTAL  += (t2 - t0);
 #endif
 
 #ifdef ENABLE_CHECKS
-        int errs = validate_tick(vehicles, num_vehicles, lights, num_lights);
-        if (errs) { fprintf(stderr, "[CHECK] iter %d: %d errores\n", i+1, errs); break; }
+int errs = validate_tick(vehicles, num_vehicles, lights, num_lights);
+if (errs) { fprintf(stderr, "[CHECK] iter %d: %d errores\n", i+1, errs); break; }
 #endif
 
-        print_state(i+1, -1, vehicles, num_vehicles, lights, num_lights);
+print_state(i+1, -1, vehicles, num_vehicles, lights, num_lights);
 #ifndef NO_SLEEP
-        SLEEP_1S();
+SLEEP_1S();
 #endif
-    }
+
+// (c) Parada anticipada por racha
+if (moved <= STOP_EPS) streak++;
+else streak = 0;
+
+if (streak >= STOP_STREAK) {
+printf("Parada anticipada en iter %d (moved=%d, streak=%d)\n",
+i+1, moved, streak);
+break;
+}
+}
 
 #ifdef ENABLE_TIMING
-    if (ACC_TOTAL > 0.0) {
-        printf("TIMING (secuencial): luces=%.6fs (%.1f%%), vehiculos=%.6fs (%.1f%%), total=%.6fs\n",
-               ACC_LIGHTS, 100.0*ACC_LIGHTS/ACC_TOTAL,
-               ACC_MOVE,   100.0*ACC_MOVE/ACC_TOTAL,
-               ACC_TOTAL);
-    }
+if (ACC_TOTAL > 0.0) {
+printf("TIMING (secuencial): luces=%.6fs (%.1f%%), vehiculos=%.6fs (%.1f%%), total=%.6fs\n",
+ACC_LIGHTS, 100.0*ACC_LIGHTS/ACC_TOTAL,
+ACC_MOVE,   100.0*ACC_MOVE/ACC_TOTAL,
+ACC_TOTAL);
+}
 #endif
 }
 
